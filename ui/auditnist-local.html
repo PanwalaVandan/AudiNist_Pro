@@ -5317,10 +5317,11 @@ async function aaAssessControl(ctrlEl, chunks) {
   // strict validators still gate the result, so this only recovers well-formed
   // answers that a transient defect would otherwise have discarded.
   const opts = { json: true, temperature: 0, maxTokens: 4000, numCtx: 8192 };
-  let lastErr;
+  let lastErr, lastResp;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const resp = aaParseJSON(await callAI(prompt, opts));
+      lastResp = resp;  // keep the model's parsed content even if validation later rejects it
       const qualified = aaValidateQualification(resp, shown);
       const { evidence: _omit, ...result } = resp;
       const reviewFlags = aaValidateProposal(result, qualified, context, cutoff);
@@ -5329,7 +5330,12 @@ async function aaAssessControl(ctrlEl, chunks) {
       lastErr = err;
     }
   }
-  throw lastErr;
+  // All attempts failed the contract. Don't discard the model's work — attach its
+  // best-effort parsed output (null if the JSON never parsed) so the caller can
+  // drop it into the editable Notes/Evidence fields for manual review and editing.
+  const e = new Error(lastErr ? lastErr.message : 'AI response could not be validated');
+  e.draft = lastResp || null;
+  throw e;
 }
 
 /** Remove any AI proposal box already on this control (so a re-run replaces it). */
@@ -5378,7 +5384,35 @@ function aaRenderProposal(ctrlEl, proposal) {
 
 /** A control whose AI response failed JSON/validation — show a manual-review box on it
  *  so the auditor sees the AI could not produce a reviewable proposal (nothing applied). */
-function aaRenderManualReview(ctrlEl, message) {
+/** Compose human-readable Notes + Evidence drafts from a model response that
+ *  failed the strict validation contract. Tolerant of missing/partial fields —
+ *  the whole point is to salvage whatever the model produced for a human to edit. */
+function aaComposeDraft(draft) {
+  const r = draft || {};
+  const arr = x => Array.isArray(x) ? x.filter(s => typeof s === 'string' && s.trim()) : [];
+  const notes = [];
+  if (r.requirement) notes.push(`Requirement: ${r.requirement}`);
+  if (r.preliminary_signal) notes.push(`AI signal: ${r.preliminary_signal}${r.confidence_band ? ` (${r.confidence_band})` : ''}`);
+  if (arr(r.supported).length) notes.push(`Supported: ${arr(r.supported).join('; ')}`);
+  if (arr(r.partially_supported).length) notes.push(`Partially supported: ${arr(r.partially_supported).join('; ')}`);
+  if (arr(r.missing_or_unverified).length) notes.push(`Missing / unverified: ${arr(r.missing_or_unverified).join('; ')}`);
+  if (arr(r.limitations).length) notes.push(`Limitations: ${arr(r.limitations).join('; ')}`);
+  if (arr(r.ambiguities).length) notes.push(`Ambiguities: ${arr(r.ambiguities).join('; ')}`);
+  if (r.risk_observation) notes.push(`Risk: ${r.risk_observation}`);
+  const evidence = (Array.isArray(r.evidence) ? r.evidence : []).map(e => {
+    const q = typeof e?.quote === 'string' ? e.quote.trim() : '';
+    if (!q) return '';
+    const role = e?.evidence_role ? ` [${e.evidence_role}]` : '';
+    return `"${q}" — ${e?.source || '?'} p.${e?.page ?? '?'}${role}`;
+  }).filter(Boolean);
+  return { notes: notes.join('\n'), evidence: evidence.join('\n') };
+}
+
+/** A control whose AI response failed JSON/validation. Show the warning AND, when
+ *  the model did produce parseable content (draft), drop that content into the
+ *  editable Auditor Notes / Evidence fields (marked, non-destructive) so a human
+ *  can edit it instead of starting from nothing. Compliance/risk are never set. */
+function aaRenderManualReview(ctrlEl, message, draft) {
   aaClearProposalBox(ctrlEl);
   const host = ctrlEl.querySelector('.control-body') || ctrlEl;
   const box = document.createElement('div');
@@ -5386,8 +5420,48 @@ function aaRenderManualReview(ctrlEl, message) {
   const h = document.createElement('p'); h.className = 'font-semibold text-red-300 text-sm';
   h.textContent = '⚠ AI proposal requires manual review'; box.appendChild(h);
   const p = document.createElement('p'); p.className = 'text-xs text-gray-400 whitespace-pre-wrap';
-  p.textContent = `The AI response did not meet the validation contract, so nothing was applied. Reason: ${message}`;
-  box.appendChild(p); host.appendChild(box);
+  p.textContent = `The AI response did not meet the validation contract, so nothing was applied automatically. Reason: ${message}`;
+  box.appendChild(p);
+
+  const composed = draft ? aaComposeDraft(draft) : { notes: '', evidence: '' };
+  const hasDraft = composed.notes || composed.evidence;
+  if (hasDraft && !isAuditLocked()) {
+    const marker = T('ai_draft_marker').replace('{reason}', message);
+    const notesEl = ctrlEl.querySelector('.notes');
+    const evEl = ctrlEl.querySelector('.evidencia');
+    // Fill only empty fields, so an auditor's own text is never overwritten.
+    let filled = false;
+    if (notesEl && !notesEl.value.trim() && composed.notes) {
+      notesEl.value = `${marker}\n${composed.notes}`;
+      if (typeof autoGrowTextarea === 'function') autoGrowTextarea(notesEl);
+      filled = true;
+    }
+    if (evEl && !evEl.value.trim() && composed.evidence) {
+      evEl.value = `${marker}\n${composed.evidence}`;
+      if (typeof autoGrowTextarea === 'function') autoGrowTextarea(evEl);
+      if (typeof toggleValidateBtn === 'function') toggleValidateBtn(evEl);
+      filled = true;
+    }
+    const info = document.createElement('p'); info.className = 'text-xs text-amber-300';
+    if (filled) {
+      info.textContent = T('ai_draft_placed');
+      box.appendChild(info);
+    } else {
+      // Fields already had content — offer a non-destructive copy button instead.
+      const btn = document.createElement('button'); btn.type = 'button';
+      btn.className = 'px-2 py-1 bg-indigo-700 rounded text-white text-xs hover:bg-indigo-600';
+      btn.textContent = T('ai_draft_copy_btn');
+      btn.addEventListener('click', () => {
+        if (isAuditLocked()) return;
+        if (!confirm(T('ai_draft_overwrite_confirm'))) return;
+        if (notesEl && composed.notes) { notesEl.value = `${marker}\n${composed.notes}`; if (typeof autoGrowTextarea === 'function') autoGrowTextarea(notesEl); }
+        if (evEl && composed.evidence) { evEl.value = `${marker}\n${composed.evidence}`; if (typeof autoGrowTextarea === 'function') autoGrowTextarea(evEl); if (typeof toggleValidateBtn === 'function') toggleValidateBtn(evEl); }
+        btn.disabled = true;
+      });
+      box.appendChild(btn);
+    }
+  }
+  host.appendChild(box);
 }
 
 function aaCopyDraft(key) {
@@ -5520,7 +5594,7 @@ async function runAutoAnalysis() {
       }
     } catch (err) {
       failures++;
-      aaRenderManualReview(ctrlEl, err.message);
+      aaRenderManualReview(ctrlEl, err.message, err.draft);
       document.getElementById(logId).innerHTML =
         `❌ <span class="text-red-400">${ctrlName}</span>` +
         `<span class="text-gray-500 text-xs ml-2">requires manual review: ${escapeHTML(err.message)}</span>`;
@@ -8097,7 +8171,7 @@ focus_close:'✕ Cerrar', focus_autosave_note:'Los cambios se guardan automátic
 work_view_toggle_title:'Alternar entre la vista de dashboard y una vista compacta para trabajar control a control',
 fw_switch_title:'Click para cambiar a', status_dot_title:'Estado de cumplimiento',
 focus_mode_btn_title:'Modo Enfoque — editor a pantalla completa', evaluated_label:'evaluado', focus_mode_title:'Modo Enfoque',
-alert_unsaved_changes:'⚠️ Tienes cambios sin guardar. ¿Quieres continuar sin guardar?', alert_audit_not_found:'⚠️ No se encontró la auditoría', alert_audit_loaded:'✅ Auditoría "{name}" cargada correctamente', alert_library_load_failed:'⚠️ No se pudo cargar la biblioteca de controles.', alert_control_already_evaluated:'⚠️ Este control ya ha sido evaluado. Debes eliminarlo para volver a evaluarlo.', alert_control_already_added:'⚠️ Este control ya está añadido a la auditoría actual.', alert_ai_no_valid_response:'⚠️ La IA no generó una respuesta válida', alert_ollama_error:'❌ Error: {err}\n\nAsegúrate de que Ollama esté corriendo con:\nOLLAMA_ORIGINS=\'*\' ollama serve\n\nY el modelo descargado:\nollama pull qwen2.5:3b', alert_report_saved:'✅ Informe guardado localmente.', alert_json_imported:'✅ JSON importado correctamente.', alert_json_import_error:'❌ Error al importar JSON: ', alert_fill_company:'🛑 Completa empresa auditada y auditora para generar el informe', alert_pdf_gen_error:'⚠️ Error generando PDF: ', alert_no_controls_selected:'🛑 No hay controles seleccionados', alert_skipped_evaluated:'⚠️ Saltados (ya evaluados): ', no_saved_reports:'No hay informes guardados aún.', no_saved_evaluations:'No hay evaluaciones guardadas.', work_no_controls:'Sin controles añadidos todavía.', pending_validation:'Pendiente de validar', grid_already_added:'Ya está en tu lista de controles, pendiente de valorar — ', recommended_control:'Control recomendado', control_of:'Control de ', work_filter_none:'✅ Nada pendiente de validar.',
+alert_unsaved_changes:'⚠️ Tienes cambios sin guardar. ¿Quieres continuar sin guardar?', alert_audit_not_found:'⚠️ No se encontró la auditoría', alert_audit_loaded:'✅ Auditoría "{name}" cargada correctamente', alert_library_load_failed:'⚠️ No se pudo cargar la biblioteca de controles.', alert_control_already_evaluated:'⚠️ Este control ya ha sido evaluado. Debes eliminarlo para volver a evaluarlo.', alert_control_already_added:'⚠️ Este control ya está añadido a la auditoría actual.', alert_ai_no_valid_response:'⚠️ La IA no generó una respuesta válida', alert_ollama_error:'❌ Error: {err}\n\nAsegúrate de que Ollama esté corriendo con:\nOLLAMA_ORIGINS=\'*\' ollama serve\n\nY el modelo descargado:\nollama pull qwen2.5:3b', alert_report_saved:'✅ Informe guardado localmente.', alert_json_imported:'✅ JSON importado correctamente.', alert_json_import_error:'❌ Error al importar JSON: ', alert_fill_company:'🛑 Completa empresa auditada y auditora para generar el informe', alert_pdf_gen_error:'⚠️ Error generando PDF: ', alert_no_controls_selected:'🛑 No hay controles seleccionados', alert_skipped_evaluated:'⚠️ Saltados (ya evaluados): ', no_saved_reports:'No hay informes guardados aún.', no_saved_evaluations:'No hay evaluaciones guardadas.', work_no_controls:'Sin controles añadidos todavía.', pending_validation:'Pendiente de validar', grid_already_added:'Ya está en tu lista de controles, pendiente de valorar — ', recommended_control:'Control recomendado', control_of:'Control de ', work_filter_none:'✅ Nada pendiente de validar.', ai_draft_marker:'[BORRADOR IA — requiere revisión manual: {reason}] edítelo antes de usar', ai_draft_placed:'Borrador de IA colocado abajo en Notas del Auditor y Evidencia — edítelo antes de usar.', ai_draft_copy_btn:'Volcar borrador de IA en Notas y Evidencia', ai_draft_overwrite_confirm:'¿Reemplazar el texto actual de Notas y Evidencia con el borrador de IA?',
 new_audit_btn:'Nueva Auditoría',
 new_audit_confirm:'⚠️ Esto borrará por completo el espacio de trabajo actual: empresa, auditor, controles, evaluaciones y paneles — sin posibilidad de deshacer. Si tienes cambios sin guardar, expórtalos primero. ¿Continuar con una nueva auditoría en blanco?',
 ia_suggest_btn:'🤖 IA Suggest', generating:'Generando...',
@@ -8316,7 +8390,7 @@ focus_close:'✕ Close', focus_autosave_note:'Changes are saved automatically as
 work_view_toggle_title:'Toggle between the dashboard view and a compact per-control view',
 fw_switch_title:'Click to switch to', status_dot_title:'Compliance status',
 focus_mode_btn_title:'Focus Mode — full-screen editor', evaluated_label:'evaluated', focus_mode_title:'Focus Mode',
-alert_unsaved_changes:'⚠️ You have unsaved changes. Continue without saving?', alert_audit_not_found:'⚠️ Audit not found', alert_audit_loaded:'✅ Audit "{name}" loaded successfully', alert_library_load_failed:'⚠️ Could not load the control library.', alert_control_already_evaluated:'⚠️ This control has already been evaluated. Remove it to evaluate it again.', alert_control_already_added:'⚠️ This control is already added to the current audit.', alert_ai_no_valid_response:'⚠️ The AI did not generate a valid response', alert_ollama_error:'❌ Error: {err}\n\nMake sure Ollama is running with:\nOLLAMA_ORIGINS=\'*\' ollama serve\n\nAnd the model is downloaded:\nollama pull qwen2.5:3b', alert_report_saved:'✅ Report saved locally.', alert_json_imported:'✅ JSON imported successfully.', alert_json_import_error:'❌ Error importing JSON: ', alert_fill_company:'🛑 Fill in the audited and auditing companies to generate the report', alert_pdf_gen_error:'⚠️ Error generating PDF: ', alert_no_controls_selected:'🛑 No controls selected', alert_skipped_evaluated:'⚠️ Skipped (already evaluated): ', no_saved_reports:'No saved reports yet.', no_saved_evaluations:'No saved evaluations.', work_no_controls:'No controls added yet.', pending_validation:'Pending validation', grid_already_added:'Already in your control list, pending assessment — ', recommended_control:'Recommended control', control_of:'Control for ', work_filter_none:'✅ Nothing pending validation.',
+alert_unsaved_changes:'⚠️ You have unsaved changes. Continue without saving?', alert_audit_not_found:'⚠️ Audit not found', alert_audit_loaded:'✅ Audit "{name}" loaded successfully', alert_library_load_failed:'⚠️ Could not load the control library.', alert_control_already_evaluated:'⚠️ This control has already been evaluated. Remove it to evaluate it again.', alert_control_already_added:'⚠️ This control is already added to the current audit.', alert_ai_no_valid_response:'⚠️ The AI did not generate a valid response', alert_ollama_error:'❌ Error: {err}\n\nMake sure Ollama is running with:\nOLLAMA_ORIGINS=\'*\' ollama serve\n\nAnd the model is downloaded:\nollama pull qwen2.5:3b', alert_report_saved:'✅ Report saved locally.', alert_json_imported:'✅ JSON imported successfully.', alert_json_import_error:'❌ Error importing JSON: ', alert_fill_company:'🛑 Fill in the audited and auditing companies to generate the report', alert_pdf_gen_error:'⚠️ Error generating PDF: ', alert_no_controls_selected:'🛑 No controls selected', alert_skipped_evaluated:'⚠️ Skipped (already evaluated): ', no_saved_reports:'No saved reports yet.', no_saved_evaluations:'No saved evaluations.', work_no_controls:'No controls added yet.', pending_validation:'Pending validation', grid_already_added:'Already in your control list, pending assessment — ', recommended_control:'Recommended control', control_of:'Control for ', work_filter_none:'✅ Nothing pending validation.', ai_draft_marker:'[AI DRAFT — requires manual review: {reason}] edit before use', ai_draft_placed:'AI draft placed in Auditor Notes & Evidence below — edit before use.', ai_draft_copy_btn:'Put AI draft into Notes & Evidence', ai_draft_overwrite_confirm:'Replace the current Notes and Evidence text with the AI draft?',
 new_audit_btn:'New Audit',
 new_audit_confirm:'⚠️ This will completely erase the current workspace: company, auditor, controls, evaluations, and dashboards — with no way to undo it. If you have unsaved changes, export them first. Continue with a new, blank audit?',
 ia_suggest_btn:'🤖 AI Suggest', generating:'Generating...',
