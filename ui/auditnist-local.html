@@ -1194,7 +1194,11 @@ async function callLocalModel(prompt, opts = {}) {
       ...(opts.json ? { format: 'json' } : {}),
       options: {
         temperature: opts.temperature ?? AI_CONFIG.temperature,
-        num_predict: opts.maxTokens ?? AI_CONFIG.maxTokens
+        num_predict: opts.maxTokens ?? AI_CONFIG.maxTokens,
+        // Ollama defaults num_ctx small (~2048); a long evidence prompt plus a
+        // multi-item JSON answer needs more room, or the output requirements get
+        // pushed out of context and the reply comes back malformed/truncated.
+        ...(opts.numCtx ? { num_ctx: opts.numCtx } : {})
       }
     })
   });
@@ -5312,7 +5316,7 @@ async function aaAssessControl(ctrlEl, chunks) {
   // deterministically, and retry once before giving up to manual review. The
   // strict validators still gate the result, so this only recovers well-formed
   // answers that a transient defect would otherwise have discarded.
-  const opts = { json: true, temperature: 0, maxTokens: 4000 };
+  const opts = { json: true, temperature: 0, maxTokens: 4000, numCtx: 8192 };
   let lastErr;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
