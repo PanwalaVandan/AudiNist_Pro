@@ -5197,7 +5197,14 @@ function aaExactQuote(item, candidate) {
 }
 
 function aaValidateQualification(response, shown) {
-  if (!Array.isArray(response.evidence) || response.evidence.length !== shown.length) throw Error('Incomplete evidence qualification');
+  // Accept a SUBSET of the excerpts. Small models routinely qualify only the
+  // excerpts they consider relevant instead of echoing all five, which used to
+  // hard-fail every control as "Incomplete evidence qualification" before its
+  // reasoning was ever looked at. Each item the model DID return is still fully
+  // validated below (exact quote, matching id/source/page, enums, period); the
+  // "qualified N of M" gap is surfaced as a review flag by the caller. Returning
+  // MORE items than were shown is still invalid (a duplicate or hallucinated id).
+  if (!Array.isArray(response.evidence) || response.evidence.length > shown.length) throw Error('Invalid evidence qualification set');
   const ids = new Set();
   for (const e of response.evidence) {
     const c = shown.find(x => x.id === e.id);
@@ -5325,6 +5332,8 @@ async function aaAssessControl(ctrlEl, chunks) {
       const qualified = aaValidateQualification(resp, shown);
       const { evidence: _omit, ...result } = resp;
       const reviewFlags = aaValidateProposal(result, qualified, context, cutoff);
+      if (qualified.length < shown.length)
+        reviewFlags.unshift(`Model qualified only ${qualified.length} of ${shown.length} retrieved excerpts — confirm the others were genuinely irrelevant`);
       return { context, cutoff, evidence: qualified, result, reviewFlags };
     } catch (err) {
       lastErr = err;
